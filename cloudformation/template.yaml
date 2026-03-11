@@ -1,0 +1,209 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  SmartDoc Analyzer — Serverless AI document analysis pipeline.
+  Uploads to S3 trigger Lambda, which calls Amazon Bedrock (Claude),
+  and stores results in DynamoDB. Results are queryable via API Gateway.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: smartdoc-analyzer
+    Description: Used as a prefix for all resource names.
+
+Resources:
+
+  # ─────────────────────────────────────────────
+  # DynamoDB — stores analysis results
+  # ─────────────────────────────────────────────
+  AnalysisTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${ProjectName}-results'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+
+  # ─────────────────────────────────────────────
+  # IAM Role — Lambda execution permissions
+  # ─────────────────────────────────────────────
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: SmartDocPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadFromS3
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub 'arn:aws:s3:::${ProjectName}-documents-${AWS::AccountId}/*'
+              - Sid: ReadWriteDynamoDB
+                Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:Scan
+                  - dynamodb:Query
+                Resource: !GetAtt AnalysisTable.Arn
+              - Sid: InvokeBedrock
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                Resource: !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/anthropic.claude-3-haiku-20240307-v1:0'
+
+  # ─────────────────────────────────────────────
+  # Lambda Function — document analyzer + API handler
+  # ─────────────────────────────────────────────
+  AnalysisFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-analyzer'
+      Runtime: python3.12
+      Handler: handler.lambda_handler
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          DYNAMODB_TABLE: !Ref AnalysisTable
+      Code:
+        # Placeholder — deploy real code with scripts/deploy.sh after stack creation
+        ZipFile: |
+          def lambda_handler(event, context):
+              return {'statusCode': 200, 'body': 'Run deploy.sh to upload real Lambda code.'}
+
+  # Allow S3 to invoke the Lambda function
+  LambdaPermissionS3:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt AnalysisFunction.Arn
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+
+  # ─────────────────────────────────────────────
+  # S3 Bucket — document uploads trigger Lambda
+  # ─────────────────────────────────────────────
+  DocumentBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: LambdaPermissionS3
+    Properties:
+      BucketName: !Sub '${ProjectName}-documents-${AWS::AccountId}'
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: 's3:ObjectCreated:*'
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: suffix
+                    Value: .txt
+            Function: !GetAtt AnalysisFunction.Arn
+
+  # ─────────────────────────────────────────────
+  # API Gateway — REST API to query results
+  # ─────────────────────────────────────────────
+  ResultsApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${ProjectName}-api'
+      Description: Query document analysis results from DynamoDB
+
+  # /results
+  ResultsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ResultsApi
+      ParentId: !GetAtt ResultsApi.RootResourceId
+      PathPart: results
+
+  # /results/{id}
+  ResultsByIdResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ResultsApi
+      ParentId: !Ref ResultsResource
+      PathPart: '{id}'
+
+  # GET /results
+  GetResultsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ResultsApi
+      ResourceId: !Ref ResultsResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AnalysisFunction.Arn}/invocations'
+
+  # GET /results/{id}
+  GetResultsByIdMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ResultsApi
+      ResourceId: !Ref ResultsByIdResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AnalysisFunction.Arn}/invocations'
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - GetResultsMethod
+      - GetResultsByIdMethod
+    Properties:
+      RestApiId: !Ref ResultsApi
+      StageName: prod
+
+  # Allow API Gateway to invoke Lambda
+  LambdaPermissionApiGateway:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt AnalysisFunction.Arn
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ResultsApi}/*/*'
+
+# ─────────────────────────────────────────────
+# Outputs — printed after successful deployment
+# ─────────────────────────────────────────────
+Outputs:
+  DocumentBucketName:
+    Description: Upload .txt files here to trigger analysis
+    Value: !Ref DocumentBucket
+
+  ApiEndpoint:
+    Description: Base URL for the REST API
+    Value: !Sub 'https://${ResultsApi}.execute-api.${AWS::Region}.amazonaws.com/prod'
+
+  ResultsEndpoint:
+    Description: Query all analysis results
+    Value: !Sub 'https://${ResultsApi}.execute-api.${AWS::Region}.amazonaws.com/prod/results'
+
+  DynamoDBTable:
+    Description: DynamoDB table name
+    Value: !Ref AnalysisTable
+
+  LambdaFunction:
+    Description: Lambda function name
+    Value: !Ref AnalysisFunction
